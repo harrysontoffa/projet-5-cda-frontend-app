@@ -6,7 +6,10 @@ const routes: RouteRecordRaw[] = [
     alias:'/home',
     component: () => import('../views/home.vue')
   },
-   
+  {
+    path: '/login',
+    component: () => import('../views/login.vue')
+  },
   {
     path: '/admin/create/new_User',
     component: () => import('../views/admin/admin-create-user.vue')
