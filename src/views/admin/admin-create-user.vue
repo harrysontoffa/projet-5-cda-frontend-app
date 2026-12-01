@@ -1,0 +1,3 @@
+<template>
+    inscription works
+</template>
