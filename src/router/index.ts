@@ -14,6 +14,10 @@ const routes: RouteRecordRaw[] = [
     path: '/admin/create/new_User',
     component: () => import('../views/admin/admin-create-user.vue')
   },
+  {
+    path: '/absence-request',
+    component: () => import('../views/absence-request.vue')
+  },
 ];
 
 const router = createRouter({
