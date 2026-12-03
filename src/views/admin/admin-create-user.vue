@@ -1,31 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, useTemplateRef, watch } from 'vue'
 import FieldError from '@/components/FieldError.vue'
-
+import axios from 'axios'
+import { useApi } from '@/composables/useApi'
 /* ------------------------------------------------------------------ Types */
 
 // Mêmes valeurs que l'enum PHP App\Enum\Role
-type Role = 'ROLE_EMPLOYEE' | 'ROLE_MANAGER' | 'ROLE_HR' | 'ROLE_ADMIN'
-
-interface NewUserPayload {
-  firstname: string
-  lastname: string
-  email: string
-  password: string
-  is_active: boolean
-  role: Role
-  manager_id: number | null
-}
+type Role = 'ROLE_EMPLOYEE' | 'ROLE_MANAGER' | 'ROLE_HR'
 
 interface Manager {
-  id_user: number
+  iri: string // valeur envoyée à l'API, ex. '/api/users/8'
   firstname: string
   lastname: string
 }
-
-const emit = defineEmits<{
-  create: [payload: NewUserPayload]
-}>()
 
 /* -------------------------------------------------------------- Constantes */
 
@@ -47,7 +34,6 @@ const ROLE_OPTIONS: { value: Role; id: string; label: string }[] = [
   { value: 'ROLE_EMPLOYEE', id: 'role-employee', label: 'Employé' },
   { value: 'ROLE_MANAGER', id: 'role-manager', label: 'Manager' },
   { value: 'ROLE_HR', id: 'role-hr', label: 'Ressources humaines' },
-  { value: 'ROLE_ADMIN', id: 'role-admin', label: 'Administrateur' },
 ]
 
 // Libellé et identifiant HTML de chaque champ validé, dans l'ordre d'affichage
@@ -67,21 +53,35 @@ const TYPED_FIELDS = ['firstname', 'lastname', 'email', 'password', 'passwordCon
 
 /* ------------------------------------------------------------------- État */
 
+// Chaque ref reçoit la dernière valeur saisie dans son champ
+const firstname = ref('')
+const lastname = ref('')
+const email = ref('')
+const password = ref('')
+const passwordConfirm = ref('')
+const role = ref<Role | ''>('')
+const managerId = ref<string | null>(null) // IRI du responsable, ex. '/api/users/8'
+const isActive = ref(true) // DEFAULT TRUE
+
+// Regroupe les refs pour la validation : form.firstname lit et écrit firstname.value
 const form = reactive({
-  firstname: '',
-  lastname: '',
-  email: '',
-  password: '',
-  passwordConfirm: '',
-  role: '' as Role | '',
-  managerId: null as number | null,
-  isActive: true, // DEFAULT TRUE
+  firstname,
+  lastname,
+  email,
+  password,
+  passwordConfirm,
+  role,
+  managerId,
+  isActive,
 })
+
+// Toujours à jour : se recalcule à chaque frappe dans un champ
+
 
 // Données de démonstration : à remplacer par la liste renvoyée par l'API
 const managers = ref<Manager[]>([
-  { id_user: 1, firstname: 'Responsable', lastname: 'Démo 1' },
-  { id_user: 2, firstname: 'Responsable', lastname: 'Démo 2' },
+  { iri: '/api/users/8', firstname: 'users11', lastname: 'example11' },
+  { iri: '/api/users/3', firstname: 'Marie', lastname: 'Manager' },
 ])
 
 // À renseigner quand l'API répond que l'adresse existe déjà (contrainte UNIQUE)
@@ -181,7 +181,7 @@ const roleError = computed(() =>
 
 const managerError = computed(() => {
   if (form.managerId === null) return '' // manager_id accepte NULL
-  return managers.value.some((manager) => manager.id_user === form.managerId)
+  return managers.value.some((manager) => manager.iri === form.managerId)
     ? ''
     : 'Sélectionnez un responsable présent dans la liste.'
 })
@@ -270,8 +270,46 @@ function focusField(inputId: string) {
   input?.scrollIntoView({ block: 'center' })
   input?.focus({ preventScroll: true })
 }
+const api= useApi()
+const etat = ref<'repos'|'envoi'|'succes'|'erreur'>('repos')
+const messageErreur = ref('')
+
+// Mêmes valeurs rognées que celles contrôlées par la validation
+const user = computed(() => ({
+  email: email.value.trim(),
+  plainPassword: password.value,
+  firstname: normalizeName(firstname.value),
+  lastname: normalizeName(lastname.value),
+  roles: [role.value], // l'API attend un tableau, ex. ['ROLE_EMPLOYEE']
+  manager: managerId.value, // '/api/users/7', ou null = aucun responsable
+}))
+
+// Remet le formulaire à son état de départ, prêt pour un nouveau compte
+async function resetForm() {
+  firstname.value = ''
+  lastname.value = ''
+  email.value = ''
+  password.value = ''
+  passwordConfirm.value = ''
+  role.value = ''
+  managerId.value = null
+  isActive.value = true
+  showPassword.value = false
+  takenEmail.value = ''
+
+  // Les watchers réagissent à cette remise à zéro (délais d'affichage des erreurs,
+  // effacement du message) : on attend qu'ils aient fini, puis on annule leurs effets
+  await nextTick()
+  clearTimers()
+  FIELD_NAMES.forEach((field) => {
+    revealed[field] = false
+    modified[field] = false
+  })
+}
 
 async function handleSubmit() {
+  if (etat.value === 'envoi') return // envoi déjà en cours
+
   clearTimers()
   FIELD_NAMES.forEach((field) => {
     revealed[field] = true
@@ -279,28 +317,42 @@ async function handleSubmit() {
   submitAttempted.value = true
   announcement.value = ''
   statusMessage.value = ''
+  messageErreur.value = ''
   await nextTick()
 
   if (errorList.value.length > 0) {
     errorSummary.value?.focus()
+    etat.value = 'erreur'
     return
   }
 
-  // Envoi valide : le résumé ne réapparaîtra qu'après un nouvel envoi invalide
-  submitAttempted.value = false
-  emit('create', {
-    firstname: normalizeName(form.firstname),
-    lastname: normalizeName(form.lastname),
-    email: form.email.trim(),
-    password: form.password,
-    is_active: form.isActive,
-    role: form.role as Role,
-    manager_id: form.managerId,
-  })
+  etat.value = 'envoi'
+  try {
+    await api.post('/api/users', user.value)
+    etat.value = 'succes'
+    // Envoi valide : le résumé ne réapparaîtra qu'après un nouvel envoi invalide
+    submitAttempted.value = false
+    await resetForm()
+    statusMessage.value = 'Le compte a bien été créé.'
+  } catch (error) {
+    etat.value = 'erreur'
+    const statut = axios.isAxiosError(error) ? error.response?.status : undefined
 
-  // TODO : remplacer ce message une fois l'appel à l'API en place
-  statusMessage.value =
-    'Le formulaire est valide. L’envoi à l’API n’est pas encore branché : aucun compte n’a été créé.'
+    if (statut === 409) {
+      takenEmail.value = email.value.trim() // l'erreur s'affiche aussi sous le champ e-mail
+      messageErreur.value = 'Cette adresse e-mail est déjà utilisée. Utilisez une autre adresse.'
+    } else if (statut === 400) {
+      messageErreur.value = 'Certaines informations sont invalides. Vérifiez le formulaire.'
+    } else if (statut === undefined) {
+      messageErreur.value = 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.'
+    } else {
+      messageErreur.value = 'Une erreur est survenue. Réessayez dans quelques instants.'
+    }
+
+    // Une erreur de champ (409) apparaît dans le résumé : il reçoit le focus
+    await nextTick()
+    if (errorList.value.length > 0) errorSummary.value?.focus()
+  }
 }
 
 /* ------------------------------------------------------------------ Styles */
@@ -375,7 +427,7 @@ function controlClasses(field: FieldName) {
             <!-- autocomplete="off" : l'administrateur saisit les données d'une autre personne -->
             <input
               id="firstname"
-              v-model="form.firstname"
+              v-model="firstname"
               type="text"
               name="firstname"
               required
@@ -395,7 +447,7 @@ function controlClasses(field: FieldName) {
             </p>
             <input
               id="lastname"
-              v-model="form.lastname"
+              v-model="lastname"
               type="text"
               name="lastname"
               required
@@ -420,7 +472,7 @@ function controlClasses(field: FieldName) {
             </p>
             <input
               id="email"
-              v-model="form.email"
+              v-model="email"
               type="email"
               name="email"
               required
@@ -465,7 +517,7 @@ function controlClasses(field: FieldName) {
             </div>
             <input
               id="password"
-              v-model="form.password"
+              v-model="password"
               :type="showPassword ? 'text' : 'password'"
               name="password"
               required
@@ -489,7 +541,7 @@ function controlClasses(field: FieldName) {
             </p>
             <input
               id="password-confirm"
-              v-model="form.passwordConfirm"
+              v-model="passwordConfirm"
               :type="showPassword ? 'text' : 'password'"
               name="password_confirmation"
               required
@@ -546,7 +598,7 @@ function controlClasses(field: FieldName) {
               >
                 <input
                   :id="option.id"
-                  v-model="form.role"
+                  v-model="role"
                   type="radio"
                   name="role"
                   :value="option.value"
@@ -570,66 +622,34 @@ function controlClasses(field: FieldName) {
             </p>
             <select
               id="manager-id"
-              v-model="form.managerId"
+              v-model="managerId"
               name="manager_id"
               :class="controlClasses('managerId')"
               :aria-invalid="Boolean(visibleErrors.managerId)"
               aria-describedby="manager-id-hint manager-id-error"
             >
               <option :value="null">Aucun responsable</option>
-              <option v-for="manager in managers" :key="manager.id_user" :value="manager.id_user">
+              <option v-for="manager in managers" :key="manager.iri" :value="manager.iri">
                 {{ manager.firstname }} {{ manager.lastname }}
               </option>
             </select>
             <FieldError id="manager-id-error" :message="visibleErrors.managerId" />
           </div>
 
-          <div>
-            <label for="is-active" class="flex min-h-12 cursor-pointer items-center gap-3">
-              <span class="relative flex size-7 shrink-0">
-                <input
-                  id="is-active"
-                  v-model="form.isActive"
-                  type="checkbox"
-                  name="is_active"
-                  aria-describedby="is-active-hint"
-                  :class="[
-                    'peer size-7 cursor-pointer appearance-none rounded border-2 border-slate-700 bg-white checked:border-blue-900 checked:bg-blue-900 forced-colors:appearance-auto',
-                    focusClasses,
-                  ]"
-                />
-                <svg
-                  aria-hidden="true"
-                  focusable="false"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="4"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  class="pointer-events-none absolute inset-0 hidden size-7 p-1 text-white peer-checked:block forced-colors:hidden!"
-                >
-                  <path d="m4 12 5 5L20 6" />
-                </svg>
-              </span>
-              <span class="font-semibold">Compte actif</span>
-            </label>
-            <p id="is-active-hint" class="text-slate-700">
-              Décochez la case pour créer un compte désactivé.
-            </p>
-          </div>
+          
         </fieldset>
 
         <button
           id="submit-user"
           type="submit"
+          :disabled="etat === 'envoi'"
           :class="[
             'min-h-12 w-full cursor-pointer rounded-md border-2 border-blue-900 bg-blue-900 px-6 py-3 text-lg font-bold text-white hover:bg-blue-950',
             focusClasses,
           ]"
           @mousedown.prevent
         >
-          Créer le compte
+          {{ etat === 'envoi' ? 'Création en cours…' : 'Créer le compte' }}
         </button>
       </form>
 
@@ -640,6 +660,14 @@ function controlClasses(field: FieldName) {
           class="mt-6 rounded-md border-4 border-blue-900 bg-blue-50 p-4 font-semibold text-slate-900"
         >
           Information : {{ statusMessage }}
+        </p>
+      </div>
+      <div role="alert">
+        <p
+          v-if="messageErreur"
+          class="mt-6 rounded-md border-4 border-red-900 bg-red-50 p-4 font-semibold text-red-900"
+        >
+          Erreur : {{ messageErreur }}
         </p>
       </div>
       <p class="sr-only" aria-live="polite" aria-atomic="true">{{ announcement }}</p>

@@ -1,17 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, useTemplateRef, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import axios from 'axios'
 import FieldError from '@/components/FieldError.vue'
-
-/* ------------------------------------------------------------------ Types */
-
-interface LoginPayload {
-  email: string
-  password: string
-}
-
-const emit = defineEmits<{
-  login: [payload: LoginPayload]
-}>()
+import { useApi } from '@/composables/useApi'
 
 /* -------------------------------------------------------------- Constantes */
 
@@ -34,18 +26,30 @@ const FIELD_NAMES = Object.keys(FIELDS) as FieldName[]
 
 /* ------------------------------------------------------------------- État */
 
+// Chaque ref reçoit la dernière valeur saisie dans son champ
+const email = ref('')
+const password = ref('')
+
+// Regroupe les refs pour la validation : form.email lit et écrit email.value
 const form = reactive({
-  email: '',
-  password: '',
+  email,
+  password,
 })
 
-// À renseigner quand l'API refuse la connexion
-const apiError = ref('')
+// Données envoyées à /api/login_check
+const credentials = computed(() => ({
+  email: email.value.trim(),
+  password: password.value,
+}))
+
+const api = useApi()
+const router = useRouter()
+const etat = ref<'repos' | 'envoi' | 'succes' | 'erreur'>('repos')
+const messageErreur = ref('') // refus ou échec de la connexion
 
 const showPassword = ref(false)
 const submitAttempted = ref(false)
 const announcement = ref('') // message lu par le lecteur d'écran quand on quitte un champ
-const statusMessage = ref('') // résultat de l'envoi
 const errorSummary = useTemplateRef<HTMLDivElement>('errorSummary')
 
 const modified = reactive<Partial<Record<FieldName, boolean>>>({})
@@ -118,10 +122,9 @@ for (const field of FIELD_NAMES) {
   )
 }
 
-// Toute modification rend les anciens messages de résultat obsolètes
+// Toute modification rend l'ancien message d'erreur obsolète
 watch(form, () => {
-  apiError.value = ''
-  statusMessage.value = ''
+  messageErreur.value = ''
 })
 
 function clearTimers() {
@@ -149,30 +152,44 @@ function focusField(inputId: string) {
 }
 
 async function handleSubmit() {
+  if (etat.value === 'envoi') return // envoi déjà en cours
+
   clearTimers()
   FIELD_NAMES.forEach((field) => {
     revealed[field] = true
   })
   submitAttempted.value = true
   announcement.value = ''
-  apiError.value = ''
-  statusMessage.value = ''
+  messageErreur.value = ''
   await nextTick()
 
   if (errorList.value.length > 0) {
     errorSummary.value?.focus()
+    etat.value = 'erreur'
     return
   }
 
-  submitAttempted.value = false
-  emit('login', {
-    email: form.email.trim(),
-    password: form.password,
-  })
+  etat.value = 'envoi'
+  try {
+    const { data } = await api.post<{ token: string }>('/api/login_check', credentials.value)
+    localStorage.setItem('token', data.token) // lu par useApi pour les requêtes suivantes
+    etat.value = 'succes'
+    submitAttempted.value = false
+    await router.push('/')
+  } catch (error) {
+    etat.value = 'erreur'
+    const statut = axios.isAxiosError(error) ? error.response?.status : undefined
 
-  // TODO : remplacer ce message par l'appel à l'API quand son URL sera connue
-  statusMessage.value =
-    'Le formulaire est valide. L’API n’est pas encore branchée : vous n’êtes pas connecté.'
+    if (statut === 401) {
+      messageErreur.value = 'Adresse e-mail ou mot de passe incorrect.'
+    } else if (statut === 400) {
+      messageErreur.value = 'Certaines informations sont invalides. Vérifiez le formulaire.'
+    } else if (statut === undefined) {
+      messageErreur.value = 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.'
+    } else {
+      messageErreur.value = 'Une erreur est survenue. Réessayez dans quelques instants.'
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ Styles */
@@ -225,10 +242,10 @@ function controlClasses(field: FieldName) {
       <!-- Refus de l'API : la zone est toujours présente pour que l'alerte soit annoncée -->
       <div role="alert">
         <p
-          v-if="apiError"
+          v-if="messageErreur"
           class="mt-6 rounded-md border-4 border-red-900 bg-red-50 p-4 font-semibold text-red-900"
         >
-          Erreur : {{ apiError }}
+          Erreur : {{ messageErreur }}
         </p>
       </div>
 
@@ -248,7 +265,7 @@ function controlClasses(field: FieldName) {
           <!-- autocomplete : le gestionnaire de mots de passe peut remplir le formulaire -->
           <input
             id="email"
-            v-model="form.email"
+            v-model="email"
             type="email"
             name="email"
             required
@@ -268,7 +285,7 @@ function controlClasses(field: FieldName) {
           <p id="password-hint" class="text-slate-700">Celui de votre compte.</p>
           <input
             id="password"
-            v-model="form.password"
+            v-model="password"
             :type="showPassword ? 'text' : 'password'"
             name="password"
             required
@@ -301,25 +318,18 @@ function controlClasses(field: FieldName) {
         <button
           id="submit-login"
           type="submit"
+          :disabled="etat === 'envoi'"
           :class="[
             'min-h-12 w-full cursor-pointer rounded-md border-2 border-blue-900 bg-blue-900 px-6 py-3 text-lg font-bold text-white hover:bg-blue-950',
             focusClasses,
           ]"
           @mousedown.prevent
         >
-          Se connecter
+          {{ etat === 'envoi' ? 'Connexion en cours…' : 'Se connecter' }}
         </button>
       </form>
 
-      <!-- Zones d'annonce : toujours présentes pour être détectées par les lecteurs d'écran -->
-      <div role="status">
-        <p
-          v-if="statusMessage"
-          class="mt-6 rounded-md border-4 border-blue-900 bg-blue-50 p-4 font-semibold text-slate-900"
-        >
-          Information : {{ statusMessage }}
-        </p>
-      </div>
+      <!-- Zone d'annonce : toujours présente pour être détectée par les lecteurs d'écran -->
       <p class="sr-only" aria-live="polite" aria-atomic="true">{{ announcement }}</p>
     </div>
   </main>
