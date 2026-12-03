@@ -1,19 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from 'vue'
+import axios from 'axios'
 import DateRangeCalendar from '@/components/DateRangeCalendar.vue'
 import FieldError from '@/components/FieldError.vue'
+import { useApi } from '@/composables/useApi'
 import {
   findOverlap,
+  normalizeAbsenceTypes,
   statusLabel,
-  type AbsenceRequestPayload,
   type AbsenceType,
+  type CreateAbsenceRequest,
   type ExistingAbsence,
 } from '@/utils/absence'
 import { addDays, countWorkingDays, formatDate, isValidDate, todayDate } from '@/utils/dates'
-
-const emit = defineEmits<{
-  create: [payload: AbsenceRequestPayload]
-}>()
 
 /* -------------------------------------------------------------- Constantes */
 
@@ -39,38 +38,25 @@ const DATE_FIELDS: DateField[] = ['startDate', 'endDate']
 
 const today = ref(todayDate())
 
+// Chaque ref reçoit la dernière valeur saisie dans son champ
+const absenceTypeId = ref<number | null>(null) // id_absence_type du <select>
+const startDate = ref('') // 'AAAA-MM-JJ'
+const endDate = ref('') // 'AAAA-MM-JJ'
+const comment = ref('') // facultatif
+
+// Regroupe les refs pour la validation : form.startDate lit et écrit startDate.value
 const form = reactive({
-  idAbsenceType: null as number | null,
-  startDate: '',
-  endDate: '',
-  comment: '', // facultatif
+  absenceTypeId,
+  startDate,
+  endDate,
+  comment,
 })
 
-// Données de démonstration : à remplacer par les réponses de l'API
-const absenceTypes = ref<AbsenceType[]>([
-  {
-    id_absence_type: 1,
-    label: 'Congés payés',
-    description: 'Congés annuels.',
-    is_active: true,
-    deducts_balance: true,
-  },
-  {
-    id_absence_type: 2,
-    label: 'Maladie',
-    description: 'Arrêt de travail.',
-    is_active: true,
-    deducts_balance: false,
-  },
-  {
-    id_absence_type: 3,
-    label: 'Ancien type',
-    description: null,
-    is_active: false, // ne doit pas être proposé
-    deducts_balance: false,
-  },
-])
-// Demandes de l'utilisateur connecté, elles aussi fictives
+// Types d'absence renvoyés par GET /api/absence_types
+const absenceTypes = ref<AbsenceType[]>([])
+const typesLoading = ref(true)
+const typesError = ref('') // échec du chargement de la liste
+// Demandes de l'utilisateur connecté (données de démonstration : à remplacer par l'API)
 const myAbsences = ref<ExistingAbsence[]>([
   {
     id_absence: 1,
@@ -86,8 +72,9 @@ const myAbsences = ref<ExistingAbsence[]>([
   },
 ])
 
-// À renseigner quand l'API refuse la demande
-const apiError = ref('')
+const api = useApi()
+const etat = ref<'repos' | 'envoi' | 'succes' | 'erreur'>('repos')
+const messageErreur = ref('') // refus de l'API
 
 const submitAttempted = ref(false)
 const announcement = ref('') // message lu par le lecteur d'écran
@@ -107,10 +94,20 @@ const timers: Partial<Record<FieldName, ReturnType<typeof setTimeout>>> = {}
 // RG-DEM-01 : seuls les types actifs sont proposés
 const activeTypes = computed(() => absenceTypes.value.filter((type) => type.is_active))
 const selectedType = computed(() =>
-  activeTypes.value.find((type) => type.id_absence_type === form.idAbsenceType),
+  activeTypes.value.find((type) => type.id_absence_type === form.absenceTypeId),
 )
 
-const typeError = computed(() => (selectedType.value ? '' : 'Sélectionnez un type d’absence.'))
+// Assert\NotBlank + Assert\Positive : un entier strictement positif, jamais une chaîne
+const typeError = computed(() => {
+  const id: unknown = form.absenceTypeId
+
+  if (id === null || id === '') return 'Sélectionnez un type d’absence.'
+  if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) {
+    return 'Le type d’absence sélectionné est invalide.'
+  }
+  if (!selectedType.value) return 'Ce type d’absence n’est pas disponible.'
+  return ''
+})
 
 // Contrôles communs aux deux dates (RG-DEM-01 : obligatoires)
 function validateDate(field: DateField, label: string): string {
@@ -198,6 +195,23 @@ const errorList = computed(() =>
   })),
 )
 
+// Objet envoyé à l'API (mêmes noms que le DTO PHP CreateAbsenceRequest).
+// RG-DEM-07 : aucun identifiant d'utilisateur, le serveur utilise la session.
+// null tant que le type n'est pas un entier positif ou qu'une erreur subsiste.
+const absenceRequest = computed<CreateAbsenceRequest | null>(() => {
+  const typeId = absenceTypeId.value
+
+  if (typeof typeId !== 'number' || !Number.isInteger(typeId) || typeId <= 0) return null
+  if (Object.values(errors.value).some(Boolean)) return null
+
+  return {
+    absenceTypeId: typeId,
+    startDate: startDate.value,
+    endDate: endDate.value,
+    comment: comment.value.trim() || null,
+  }
+})
+
 /* ---------------------------------------------------------------- Watchers */
 
 // L'erreur apparaît après une pause dans la saisie, puis se met à jour en direct
@@ -229,8 +243,9 @@ watch(
   () => revealLater('comment'),
 )
 
+// Champ à choix : affichage immédiat
 watch(
-  () => form.idAbsenceType,
+  () => form.absenceTypeId,
   () => {
     revealed.type = true
   },
@@ -238,7 +253,7 @@ watch(
 
 // Toute modification rend les anciens messages de résultat obsolètes
 watch(form, () => {
-  apiError.value = ''
+  messageErreur.value = ''
   statusMessage.value = ''
 })
 
@@ -286,7 +301,48 @@ function focusField(inputId: string) {
   input?.focus({ preventScroll: true })
 }
 
+// Récupère les types d'absence pour remplir la liste déroulante
+async function loadAbsenceTypes() {
+  typesLoading.value = true
+  typesError.value = ''
+  try {
+    const { data } = await api.get('/api/absence_types')
+    absenceTypes.value = normalizeAbsenceTypes(data)
+  } catch (error) {
+    const statut = axios.isAxiosError(error) ? error.response?.status : undefined
+    typesError.value =
+      statut === undefined
+        ? 'Impossible de joindre le serveur pour charger les types d’absence.'
+        : 'Les types d’absence n’ont pas pu être chargés.'
+  } finally {
+    typesLoading.value = false
+  }
+}
+
+onMounted(loadAbsenceTypes)
+
+// Remet le formulaire à son état de départ, prêt pour une nouvelle demande
+async function resetForm() {
+  absenceTypeId.value = null
+  startDate.value = ''
+  endDate.value = ''
+  comment.value = ''
+  badInput.startDate = false
+  badInput.endDate = false
+
+  // Les watchers réagissent à cette remise à zéro : on attend qu'ils aient fini,
+  // puis on annule leurs effets
+  await nextTick()
+  clearTimers()
+  FIELD_NAMES.forEach((field) => {
+    revealed[field] = false
+    modified[field] = false
+  })
+}
+
 async function handleSubmit() {
+  if (etat.value === 'envoi') return // envoi déjà en cours
+
   today.value = todayDate() // la page a pu rester ouverte après minuit
   badInput.startDate = startInput.value?.validity.badInput ?? false
   badInput.endDate = endInput.value?.validity.badInput ?? false
@@ -294,27 +350,40 @@ async function handleSubmit() {
   FIELD_NAMES.forEach(revealNow)
   submitAttempted.value = true
   announcement.value = ''
-  apiError.value = ''
+  messageErreur.value = ''
   statusMessage.value = ''
   await nextTick()
 
-  if (errorList.value.length > 0) {
+  // absenceRequest vaut null tant qu'un champ est invalide : rien n'est envoyé
+  const request = absenceRequest.value
+  if (errorList.value.length > 0 || request === null) {
     errorSummary.value?.focus()
+    etat.value = 'erreur'
     return
   }
 
-  submitAttempted.value = false
-  // RG-DEM-07 : aucun identifiant d'utilisateur, le serveur utilise la session
-  emit('create', {
-    id_absence_type: form.idAbsenceType as number,
-    start_date: form.startDate,
-    end_date: form.endDate,
-    comment: form.comment.trim() || null,
-  })
+  etat.value = 'envoi'
+  try {
+    await api.post('/api/absences', request)
+    etat.value = 'succes'
+    // Envoi valide : le résumé ne réapparaîtra qu'après un nouvel envoi invalide
+    submitAttempted.value = false
+    await resetForm()
+    statusMessage.value = 'Votre demande d’absence a bien été envoyée. Elle est en attente de validation.'
+  } catch (error) {
+    etat.value = 'erreur'
+    const statut = axios.isAxiosError(error) ? error.response?.status : undefined
 
-  // TODO : remplacer ce message par l'appel à l'API
-  statusMessage.value =
-    'La demande est valide. L’API n’est pas encore branchée : aucune demande n’a été enregistrée.'
+    if (statut === 409) {
+      messageErreur.value = 'Cette période chevauche une de vos demandes existantes.'
+    } else if (statut === 400 || statut === 422) {
+      messageErreur.value = 'Certaines informations sont invalides. Vérifiez le formulaire.'
+    } else if (statut === undefined) {
+      messageErreur.value = 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.'
+    } else {
+      messageErreur.value = 'Une erreur est survenue. Réessayez dans quelques instants.'
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ Styles */
@@ -373,10 +442,10 @@ function controlClasses(...fields: FieldName[]) {
       <!-- Refus de l'API : la zone est toujours présente pour que l'alerte soit annoncée -->
       <div role="alert">
         <p
-          v-if="apiError"
+          v-if="messageErreur"
           class="mt-6 rounded-md border-4 border-red-900 bg-red-50 p-4 font-semibold text-red-900"
         >
-          Erreur : {{ apiError }}
+          Erreur : {{ messageErreur }}
         </p>
       </div>
 
@@ -407,14 +476,18 @@ function controlClasses(...fields: FieldName[]) {
           </p>
           <select
             id="absence-type"
-            v-model="form.idAbsenceType"
-            name="id_absence_type"
+            v-model="absenceTypeId"
+            name="absence_type_id"
             required
+            :disabled="typesLoading"
+            :aria-busy="typesLoading"
             :class="controlClasses('type')"
             :aria-invalid="Boolean(visibleErrors.type)"
             aria-describedby="absence-type-hint absence-type-error"
           >
-            <option :value="null" disabled>Choisissez un type</option>
+            <option :value="null" disabled>
+              {{ typesLoading ? 'Chargement des types…' : 'Choisissez un type' }}
+            </option>
             <option
               v-for="type in activeTypes"
               :key="type.id_absence_type"
@@ -424,6 +497,20 @@ function controlClasses(...fields: FieldName[]) {
             </option>
           </select>
           <FieldError id="absence-type-error" :message="visibleErrors.type" />
+
+          <!-- Échec du chargement : message annoncé + possibilité de réessayer -->
+          <div role="alert">
+            <p v-if="typesError" class="mt-2 font-semibold text-red-900">
+              Erreur : {{ typesError }}
+              <button
+                type="button"
+                :class="['ml-2 cursor-pointer underline underline-offset-4', focusClasses]"
+                @click="loadAbsenceTypes"
+              >
+                Réessayer
+              </button>
+            </p>
+          </div>
         </div>
 
         <fieldset class="min-w-0">
@@ -439,7 +526,7 @@ function controlClasses(...fields: FieldName[]) {
               <input
                 id="start-date"
                 ref="startInput"
-                v-model="form.startDate"
+                v-model="startDate"
                 type="date"
                 name="start_date"
                 required
@@ -458,7 +545,7 @@ function controlClasses(...fields: FieldName[]) {
               <input
                 id="end-date"
                 ref="endInput"
-                v-model="form.endDate"
+                v-model="endDate"
                 type="date"
                 name="end_date"
                 required
@@ -473,8 +560,8 @@ function controlClasses(...fields: FieldName[]) {
           </div>
 
           <DateRangeCalendar
-            v-model:start="form.startDate"
-            v-model:end="form.endDate"
+            v-model:start="startDate"
+            v-model:end="endDate"
             :today="today"
             :absences="myAbsences"
             class="mt-6"
@@ -503,7 +590,7 @@ function controlClasses(...fields: FieldName[]) {
           </p>
           <textarea
             id="comment"
-            v-model="form.comment"
+            v-model="comment"
             name="comment"
             rows="4"
             :class="controlClasses('comment')"
@@ -517,13 +604,14 @@ function controlClasses(...fields: FieldName[]) {
         <button
           id="submit-absence"
           type="submit"
+          :disabled="etat === 'envoi'"
           :class="[
             'min-h-12 w-full cursor-pointer rounded-md border-2 border-blue-900 bg-blue-900 px-6 py-3 text-lg font-bold text-white hover:bg-blue-950',
             focusClasses,
           ]"
           @mousedown.prevent
         >
-          Envoyer la demande
+          {{ etat === 'envoi' ? 'Envoi en cours…' : 'Envoyer la demande' }}
         </button>
       </form>
 
